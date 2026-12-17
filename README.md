@@ -1,8 +1,25 @@
-# Delhi Air Quality Forecasting
+# AirSight Delhi | Air quality forecasting
 
 A personal machine-learning project for station-level PM2.5 forecasting in Delhi.
 The project uses real OpenAQ observations, chronological evaluation, persistence
 and Ridge baselines, Random Forest, optional SVR/XGBoost, SHAP, and Streamlit.
+
+## Explore the dashboard
+
+For the dashboard alone, install pandas, requests and Streamlit 1.67.0 in a fresh Python 3.12 environment. Use the full setup below for model training.
+
+```sh
+python -m pip install "pandas>=2.2" requests streamlit==1.67.0
+python -m streamlit run app/ui.py
+```
+
+- **Overview** shows central Delhi at 28.6139° N, 77.2090° E. Switch between modelled US AQI, PM2.5 and PM10. Use the arrow keys on the chart or move the pointer to inspect hourly values. Download the remaining hours as CSV.
+- **Stations** compares CPCB-reported PM2.5 averages. Search for one or more stations, check timestamps and export your selection. Readings over three hours old are marked stale and excluded from the recent summary.
+- **Research** compares available historical test scores, displays the Ridge SHAP plot when present and filters the optional daily AQI archive.
+
+All times use India Standard Time. The [CAMS forecast via Open-Meteo](https://open-meteo.com/en/docs/air-quality-api) covers five calendar days including today. The first day starts at the current hour, so its range excludes earlier hours. Missing values are skipped. The lowest forecast is a relative minimum, not a health recommendation. US AQI uses a different scale from India's national AQI.
+
+A first visit starts a background refresh when the previous attempt is over an hour old. Manual refreshes share a 30-second cooldown per server process. CPCB and CAMS update independently. A failed request preserves that source's last snapshot. Forecast downloads older than 12 hours are marked stale. These freshness thresholds are app conventions. The command-line updater returns a nonzero exit status on partial or total failure.
 
 ## Project boundaries
 
@@ -47,7 +64,7 @@ Clean, engineer features, split chronologically, and evaluate:
 The application uses two public sources:
 
 - CPCB real-time PM2.5 readings through data.gov.in
-- CAMS PM2.5/PM10 forecasts through Open-Meteo
+- CAMS hourly US AQI and PM2.5/PM10 forecasts through Open-Meteo
 
 Refresh the saved live snapshots:
 
@@ -63,8 +80,7 @@ $env:DATAGOV_API_KEY = "YOUR_DEDICATED_DATA_GOV_IN_KEY"
 ```
 
 The live downloader keeps the last successful snapshot if a source is temporarily
-unavailable. Never interpret stale data as fresh: the dashboard displays the
-latest stored CPCB timestamp and source.
+unavailable. Never interpret stale data as fresh: the station table displays individual timestamps and freshness.
 
 Launch the dashboard:
 
@@ -88,3 +104,4 @@ through `data/processed/aqi_summary.csv`.
 ```powershell
 .\venv\Scripts\python.exe -m pytest -q
 ```
+
