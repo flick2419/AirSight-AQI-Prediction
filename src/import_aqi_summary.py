@@ -29,7 +29,15 @@ def import_aqi_summary(source):
         "aqi_value": "aqi",
         "air_quality_status": "status",
     })
-    frame["date"] = pd.to_datetime(frame["date"], dayfirst=True, errors="coerce")
+    # dayfirst=True alone can read 2025-01-05 as May 1. Preserve the
+    # provider's calendar date even when it includes an IST offset.
+    dates = frame["date"].astype("string").str.strip()
+    iso = dates.str.match(r"^\d{4}[-/]", na=False)
+    local = dates.str.extract(r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})(?:[ T]|$)", expand=False)
+    local = local.str.replace("/", "-", regex=False)
+    frame["date"] = pd.to_datetime(local.where(iso), format="%Y-%m-%d", errors="coerce").fillna(
+        pd.to_datetime(local.where(~iso), format="%d-%m-%Y", errors="coerce")
+    )
     frame["aqi"] = pd.to_numeric(frame["aqi"], errors="coerce")
     frame["monitoring_stations"] = pd.to_numeric(
         frame["monitoring_stations"], errors="coerce"
@@ -37,6 +45,9 @@ def import_aqi_summary(source):
     frame = frame.dropna(subset=["date", "aqi", "area"]).copy()
     frame["state"] = frame["state"].fillna("Unknown").astype(str).str.strip()
     frame["area"] = frame["area"].astype(str).str.strip()
+    frame = frame[frame.aqi.between(0, 500) & frame.area.ne("")].copy()
+    if frame.empty:
+        raise ValueError("No usable daily AQI records. Check date, area and AQI values.")
     frame["pollutant"] = frame["pollutant"].fillna("Unknown").astype(str).str.strip()
     frame["status"] = frame["status"].fillna("Unknown").astype(str).str.strip()
     frame = frame[[
@@ -60,3 +71,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
