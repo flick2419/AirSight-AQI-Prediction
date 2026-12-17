@@ -123,3 +123,8 @@ python -m pip install playwright
 python -m playwright install chromium
 python tests/browser_smoke.py
 ```
+
+
+## Vercel production app
+
+The browser dashboard is deployed from `index.html`, `app.js`, `styles.css`, and the serverless `api/stations.js` endpoint. The legacy Streamlit UI remains available for research and local development. Vercel uses the browser app for the production surface.
