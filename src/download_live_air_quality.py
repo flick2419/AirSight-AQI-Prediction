@@ -9,8 +9,8 @@ Forecast source:
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
-from tempfile import NamedTemporaryFile
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import pandas as pd
 import requests
@@ -30,12 +30,17 @@ OPEN_METEO_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 
 def fetch_live_cpcb():
     api_key = os.environ.get("DATAGOV_API_KEY", DATAGOV_DEMO_KEY)
+
+    with requests.Session() as session:
+        records = _station_records(session, api_key)
+    return _station_frame(records)
+
+
+def _station_records(session, api_key):
     records = []
     offset = 0
     page_size = 100
-    total = None
-
-    session = requests.Session()
+    total = 0
     session.mount(
         "https://",
         HTTPAdapter(
@@ -61,32 +66,46 @@ def fetch_live_cpcb():
         response.raise_for_status()
         payload = response.json()
         if payload.get("status") != "ok":
-            raise RuntimeError(
-                f"data.gov.in returned status={payload.get('status')}: "
-                f"{payload.get('message', '')}"
-            )
-        total = int(payload.get("total", total or 0))
+            raise RuntimeError("CPCB request unsuccessful")
+        total = int(payload.get("total") or total)
         page = payload.get("records", [])
+        if not isinstance(page, list) or (not page and offset < total):
+            raise ValueError("Incomplete CPCB response")
         records.extend(page)
         offset += len(page)
-        if offset > 5000:
+        if total > 5000 or offset > 5000 or (total and offset > total):
             raise ValueError("Unexpected pagination")
-        if not page or (total and offset >= total) or (not total and len(page) < page_size):
-            break
+        if (total and offset == total) or (not total and len(page) < page_size):
+            return records
 
+
+def _station_frame(records):
     frame = pd.DataFrame(records)
-    if frame.empty:
-        raise RuntimeError("No Delhi PM2.5 records were returned by CPCB data.gov.in.")
+    required = {"station", "city", "state", "pollutant_id", "pollutant_avg", "last_update"}
+    if frame.empty or not required.issubset(frame):
+        raise ValueError("Missing CPCB station fields")
 
+    # Validate upstream filters too. Unfiltered rows would mix different pollutants.
+    for name in ("station", "state", "city", "pollutant_id"):
+        frame[name] = frame[name].astype("string").str.strip()
+    frame = frame[
+        frame.station.ne("") & frame.city.str.casefold().eq("delhi")
+        & frame.state.str.casefold().eq("delhi")
+        & frame.pollutant_id.str.upper().eq("PM2.5")
+    ].copy()
     frame["timestamp"] = pd.to_datetime(
         frame["last_update"], format="%d-%m-%Y %H:%M:%S", errors="coerce"
     )
     frame["timestamp"] = frame["timestamp"].dt.tz_localize(
         "Asia/Kolkata", ambiguous="NaT", nonexistent="shift_forward"
     )
-    for column in ("pollutant_min", "pollutant_max", "pollutant_avg",
-                   "latitude", "longitude"):
-        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    frame = frame[frame.timestamp <= pd.Timestamp.now(tz="Asia/Kolkata")].copy()
+    for column, limits in {
+        "pollutant_min": (0, 10000), "pollutant_max": (0, 10000),
+        "pollutant_avg": (0, 10000), "latitude": (-90, 90), "longitude": (-180, 180)
+    }.items():
+        values = pd.to_numeric(frame.get(column, pd.Series(dtype=float)), errors="coerce")
+        frame[column] = values.where(values.between(*limits))
 
     frame = frame.rename(columns={
         "pollutant_min": "pm25_min",
@@ -94,9 +113,10 @@ def fetch_live_cpcb():
         "pollutant_avg": "pm25_avg",
     })
     # A midpoint of two extrema is not a measured average.
-    frame["pm25"] = frame["pm25_avg"].where(frame["pm25_avg"].between(0, 10000))
+    frame["pm25"] = frame["pm25_avg"]
     frame["source"] = "CPCB via data.gov.in"
-    frame["unit"] = "µg/m³"
+    # Only carry a unit when the provider explicitly reports one.
+    frame["unit"] = frame.get("unit", pd.NA)
     frame = frame.dropna(subset=["station", "timestamp", "pm25"])
     frame = frame[
         [
@@ -105,9 +125,8 @@ def fetch_live_cpcb():
             "source", "unit",
         ]
     ].sort_values(["timestamp", "station"], ascending=[False, True])
-    frame = frame.drop_duplicates(
-        subset=["station", "timestamp"], keep="first"
-    )
+    # One vote per station in city-level summary statistics.
+    frame = frame.drop_duplicates(subset=["station"], keep="first")
     if frame.empty:
         raise RuntimeError("CPCB records contained no usable PM2.5 averages.")
     return frame
@@ -125,17 +144,34 @@ def fetch_open_meteo_forecast():
     response = requests.get(OPEN_METEO_URL, params=params, timeout=(5, 15))
     response.raise_for_status()
     payload = response.json()
+    return _forecast_frame(payload), payload.get("current", {})
+
+
+def _forecast_frame(payload):
+    # Timestamps in the CSV are naive IST, matching the dashboard and old snapshots.
+    if payload.get("utc_offset_seconds", 19800) != 19800:
+        raise ValueError("Unexpected forecast timezone")
     hourly = payload.get("hourly", {})
-    frame = pd.DataFrame({
-        "timestamp": pd.to_datetime(hourly.get("time", []), errors="coerce"),
-        "pm25_forecast": pd.to_numeric(hourly.get("pm2_5", []), errors="coerce"),
-        "us_aqi": pd.to_numeric(hourly.get("us_aqi"), errors="coerce"),
-        "pm10_forecast": pd.to_numeric(hourly.get("pm10", []), errors="coerce"),
-    }).dropna(subset=["timestamp"])
-    if frame.empty or not frame.pm25_forecast.ge(0).any():
-        raise ValueError("No usable forecast hours")
-    current = payload.get("current", {})
-    return frame, current
+    times = hourly.get("time", [])
+    if not isinstance(times, list) or not times:
+        raise ValueError("Missing forecast timestamps")
+    frame = pd.DataFrame({"timestamp": pd.to_datetime(
+        times, format="%Y-%m-%dT%H:%M", errors="coerce"
+    )})
+    for field, column in (("pm2_5", "pm25_forecast"), ("pm10", "pm10_forecast"),
+                          ("us_aqi", "us_aqi")):
+        values = hourly.get(field)
+        if not isinstance(values, list) or len(values) != len(times):
+            raise ValueError(f"Incomplete {field} forecast")
+        series = pd.to_numeric(pd.Series(values), errors="coerce")
+        frame[column] = series.where(series.between(0, 10000))
+    start = pd.Timestamp.now(tz="Asia/Kolkata").floor("h").tz_localize(None)
+    valid_hours = frame.timestamp.between(start, start + pd.Timedelta(hours=119))
+    frame = frame[valid_hours & frame.timestamp.dt.minute.eq(0)]
+    frame = frame.dropna(subset=["pm25_forecast", "pm10_forecast", "us_aqi"], how="all")
+    if frame.empty or frame.timestamp.duplicated().any():
+        raise ValueError("Cannot use expired, empty or ambiguous forecast")
+    return frame.sort_values("timestamp")
 
 
 def atomic_write(path, content):
