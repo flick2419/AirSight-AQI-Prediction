@@ -128,3 +128,10 @@ python tests/browser_smoke.py
 ## Vercel production app
 
 The browser dashboard is deployed from `index.html`, `app.js`, `styles.css`, and the serverless `api/stations.js` endpoint. The legacy Streamlit UI remains available for research and local development. Vercel uses the browser app for the production surface.
+
+
+## Product evolution
+
+AirSight started as a college-level Streamlit and machine-learning prototype. The production surface now runs on Vercel as a browser-native product with a Syllabus Quest-inspired navigation system, responsive cards, a live map surface, city ranking, hourly planning, station context, health guidance, a Delhi city guide, source transparency and server-side CPCB access. The research pipeline remains in Python so its training and evaluation work stays reproducible. This separation gives the project a deployable product layer while preserving its academic experiment layer.
+
+The reference product patterns that influenced the redesign were the hourly planning workflow, model-versus-station explanation, map layers, city guides, rankings, health education and explicit data-source boundaries. AirSight uses its own visual system and Delhi-specific content.
