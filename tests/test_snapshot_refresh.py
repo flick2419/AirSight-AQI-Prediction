@@ -77,3 +77,81 @@ def test_missing_station_average_is_not_interpolated(monkeypatch):
 
     monkeypatch.setattr(feed.requests.Session, "get", lambda *a, **kw: Response())
     assert feed.fetch_live_cpcb().station.tolist() == ["B"]
+
+
+def test_rechecks_source_filters_and_keeps_latest_per_station():
+    base = dict(station=" Anand Vihar ", state="Delhi", city="Delhi", pollutant_id="PM2.5",
+                last_update="12-01-2024 10:00:00", pollutant_avg=30)
+    frame = feed._station_frame([
+        base,
+        dict(base, station="Anand Vihar", last_update="12-01-2024 11:00:00", pollutant_avg=42),
+        dict(base, station="Other", city="Mumbai"),
+        dict(base, station="Other", pollutant_id="PM10"),
+        dict(base, station=" "),
+        dict(base, station="Future", last_update="12-01-2099 11:00:00"),
+        dict(base, station="Invalid", pollutant_avg="inf"),
+    ])
+    assert frame.station.tolist() == ["Anand Vihar"]
+    assert frame.pm25.tolist() == [42]
+    assert frame.unit.isna().all()
+    assert frame.latitude.isna().all()
+    assert str(frame.timestamp.dt.tz) == "Asia/Kolkata"
+
+
+def test_incomplete_cpcb_page_is_rejected(monkeypatch):
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"status": "ok", "total": 2, "records": []}
+
+    monkeypatch.setattr(feed.requests.Session, "get", lambda *a, **kw: Response())
+    with pytest.raises(ValueError, match="Incomplete"):
+        feed.fetch_live_cpcb()
+
+
+def forecast_payload():
+    start = pd.Timestamp.now(tz="Asia/Kolkata").floor("h") + pd.Timedelta(hours=1)
+    hours = pd.date_range(start=start, periods=2, freq="h").strftime("%Y-%m-%dT%H:%M")
+    return {"hourly": {"time": list(hours), "pm2_5": [-1, 0], "pm10": [100, "inf"],
+                       "us_aqi": [125, 120]}, "utc_offset_seconds": 19800}
+
+
+def test_forecast_preserves_zero_and_masks_invalid_metrics():
+    frame = feed._forecast_frame(forecast_payload())
+    assert frame.pm25_forecast.isna().tolist() == [True, False]
+    assert frame.pm25_forecast.iloc[1] == 0
+    assert frame.pm10_forecast.isna().tolist() == [False, True]
+    assert frame.us_aqi.tolist() == [125, 120]
+
+
+@pytest.mark.parametrize("issue", ["expired", "duplicate", "truncated", "timezone", "invalid"])
+def test_unusable_feed_does_not_replace_last_forecast(data, monkeypatch, issue):
+    payload = forecast_payload()
+    hourly = payload["hourly"]
+    if issue == "expired":
+        hourly["time"] = ["2020-01-01T00:00", "2020-01-01T01:00"]
+    elif issue == "duplicate":
+        hourly["time"][1] = hourly["time"][0]
+    elif issue == "truncated":
+        hourly["us_aqi"].pop()
+    elif issue == "timezone":
+        payload["utc_offset_seconds"] = 0
+    else:
+        for field in ("pm2_5", "pm10", "us_aqi"):
+            hourly[field] = [None, -1]
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return payload
+
+    cached = data / "open_meteo_air_quality_forecast.csv"
+    cached.write_text("previous")
+    monkeypatch.setattr(feed.requests, "get", lambda *a, **kw: Response())
+    monkeypatch.setattr(feed, "fetch_live_cpcb", offline)
+    assert "forecast" in feed.refresh()
+    assert cached.read_text() == "previous"
