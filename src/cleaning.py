@@ -1,7 +1,11 @@
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
+
+if __package__:
+    from . import time_integrity
+else:  # python src/<script>.py
+    import time_integrity
 
 ROOT = Path(__file__).resolve().parents[1]
 RAW_DIR = ROOT / "data" / "raw"
@@ -13,27 +17,16 @@ def clean_station_data(file_path):
         raise ValueError(f"{file_path} must contain timestamp and pm25 columns")
     df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)
     df["timestamp"] = df["timestamp"].dt.tz_convert("Asia/Kolkata")
-    df["pm25"] = pd.to_numeric(df["pm25"], errors="coerce")
     df = df.dropna(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
     if df.empty:
         raise ValueError(f"{file_path} contains no valid timestamps")
     
-    # Define physical plausibility boundaries for pollutants
-    # e.g., PM2.5 cannot be negative or absurdly high without cap (>1000 check)
-    pollutants = ['pm25', 'pm10', 'no2', 'so2', 'co', 'oz']
-    for p in pollutants:
-        if p in df.columns:
-            # Clip negative values to 0
-            df[p] = pd.to_numeric(df[p], errors="coerce").clip(lower=0.0)
-            # Treat extreme sensor lock/faults (> 1500 ug/m3) as NaN for interpolation
-            df.loc[df[p] > 1500.0, p] = np.nan
-            
-            # Interpolate short gaps (up to 6 consecutive hours max)
-            df[p] = df[p].interpolate(method='linear', limit=6, limit_direction='both')
-            
-            # Fill remaining NaNs with rolling median or column median
-            df[p] = df[p].fillna(df[p].median())
-            
+    # PM2.5 can become a target. Never invent observations from future rows,
+    # clip invalid sensor values to zero, or impute using the full dataset.
+    for col in ("pm25", "pm10", "no2", "so2", "co", "oz"):
+        if col in df:
+            values = pd.to_numeric(df[col], errors="coerce")
+            df[col] = values.where(values.between(0, 1500))
     return df
 
 def run_cleaning_pipeline():
@@ -68,11 +61,14 @@ def run_cleaning_pipeline():
                     df_weather[["timestamp"] + weather_columns],
                     on="timestamp",
                     how="left",
+                    validate="many_to_one",
                 )
                 print("Weather data merged by timestamp.")
             
         # Save processed baseline
-        combined_air.to_csv(PROCESSED_DIR / "clean_air_quality.csv", index=False)
+        output_path = PROCESSED_DIR / "clean_air_quality.csv"
+        combined_air.to_csv(output_path, index=False)
+        time_integrity.record(output_path, verified=True)
         print(f"Successfully saved processed data to {PROCESSED_DIR / 'clean_air_quality.csv'}")
 
 if __name__ == "__main__":

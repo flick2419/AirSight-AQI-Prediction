@@ -8,8 +8,9 @@ Forecast source:
 
 import json
 import os
-import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import pandas as pd
 import requests
@@ -29,17 +30,22 @@ OPEN_METEO_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 
 def fetch_live_cpcb():
     api_key = os.environ.get("DATAGOV_API_KEY", DATAGOV_DEMO_KEY)
+
+    with requests.Session() as session:
+        records = _station_records(session, api_key)
+    return _station_frame(records)
+
+
+def _station_records(session, api_key):
     records = []
     offset = 0
-    page_size = 10
-    total = None
-
-    session = requests.Session()
+    page_size = 100
+    total = 0
     session.mount(
         "https://",
         HTTPAdapter(
             max_retries=Retry(
-                total=5,
+                total=1, respect_retry_after_header=False,
                 backoff_factor=1.0,
                 status_forcelist=(502, 503, 504),
                 allowed_methods=("GET",),
@@ -56,59 +62,61 @@ def fetch_live_cpcb():
             "filters[city]": "Delhi",
             "filters[pollutant_id]": "PM2.5",
         }
-        response = None
-        last_error = None
-        for attempt in range(3):
-            try:
-                response = session.get(DATAGOV_RESOURCE, params=params, timeout=120)
-                break
-            except requests.RequestException as error:
-                last_error = error
-                if attempt < 2:
-                    time.sleep(2 * (attempt + 1))
-        if response is None:
-            raise RuntimeError(
-                f"data.gov.in timed out or failed after retries: {last_error}"
-            )
+        response = session.get(DATAGOV_RESOURCE, params=params, timeout=(4, 10))
         response.raise_for_status()
         payload = response.json()
         if payload.get("status") != "ok":
-            raise RuntimeError(
-                f"data.gov.in returned status={payload.get('status')}: "
-                f"{payload.get('message', '')}"
-            )
-        total = int(payload.get("total", total or 0))
+            raise RuntimeError("CPCB request unsuccessful")
+        total = int(payload.get("total") or total)
         page = payload.get("records", [])
+        if not isinstance(page, list) or (not page and offset < total):
+            raise ValueError("Incomplete CPCB response")
         records.extend(page)
         offset += len(page)
-        if not page or (total and offset >= total):
-            break
+        if total > 5000 or offset > 5000 or (total and offset > total):
+            raise ValueError("Unexpected pagination")
+        if (total and offset == total) or (not total and len(page) < page_size):
+            return records
 
+
+def _station_frame(records):
     frame = pd.DataFrame(records)
-    if frame.empty:
-        raise RuntimeError("No Delhi PM2.5 records were returned by CPCB data.gov.in.")
+    required = {"station", "city", "state", "pollutant_id", "pollutant_avg", "last_update"}
+    if frame.empty or not required.issubset(frame):
+        raise ValueError("Missing CPCB station fields")
 
+    # Validate upstream filters too. Unfiltered rows would mix different pollutants.
+    for name in ("station", "state", "city", "pollutant_id"):
+        frame[name] = frame[name].astype("string").str.strip()
+    frame = frame[
+        frame.station.ne("") & frame.city.str.casefold().eq("delhi")
+        & frame.state.str.casefold().eq("delhi")
+        & frame.pollutant_id.str.upper().eq("PM2.5")
+    ].copy()
     frame["timestamp"] = pd.to_datetime(
         frame["last_update"], format="%d-%m-%Y %H:%M:%S", errors="coerce"
     )
     frame["timestamp"] = frame["timestamp"].dt.tz_localize(
         "Asia/Kolkata", ambiguous="NaT", nonexistent="shift_forward"
     )
-    for column in ("pollutant_min", "pollutant_max", "pollutant_avg",
-                   "latitude", "longitude"):
-        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    frame = frame[frame.timestamp <= pd.Timestamp.now(tz="Asia/Kolkata")].copy()
+    for column, limits in {
+        "pollutant_min": (0, 10000), "pollutant_max": (0, 10000),
+        "pollutant_avg": (0, 10000), "latitude": (-90, 90), "longitude": (-180, 180)
+    }.items():
+        values = pd.to_numeric(frame.get(column, pd.Series(dtype=float)), errors="coerce")
+        frame[column] = values.where(values.between(*limits))
 
     frame = frame.rename(columns={
         "pollutant_min": "pm25_min",
         "pollutant_max": "pm25_max",
         "pollutant_avg": "pm25_avg",
     })
-    frame["pm25"] = frame["pm25_avg"].where(
-        frame["pm25_avg"].notna(),
-        frame[["pm25_min", "pm25_max"]].mean(axis=1),
-    )
+    # A midpoint of two extrema is not a measured average.
+    frame["pm25"] = frame["pm25_avg"]
     frame["source"] = "CPCB via data.gov.in"
-    frame["unit"] = "µg/m³"
+    # Only carry a unit when the provider explicitly reports one.
+    frame["unit"] = frame.get("unit", pd.NA)
     frame = frame.dropna(subset=["station", "timestamp", "pm25"])
     frame = frame[
         [
@@ -117,9 +125,8 @@ def fetch_live_cpcb():
             "source", "unit",
         ]
     ].sort_values(["timestamp", "station"], ascending=[False, True])
-    frame = frame.drop_duplicates(
-        subset=["station", "timestamp"], keep="first"
-    )
+    # One vote per station in city-level summary statistics.
+    frame = frame.drop_duplicates(subset=["station"], keep="first")
     if frame.empty:
         raise RuntimeError("CPCB records contained no usable PM2.5 averages.")
     return frame
@@ -130,76 +137,96 @@ def fetch_open_meteo_forecast():
         "latitude": 28.6139,
         "longitude": 77.2090,
         "current": "pm2_5,pm10,us_aqi,european_aqi",
-        "hourly": "pm2_5,pm10",
+        "hourly": "pm2_5,pm10,us_aqi",
         "forecast_days": 5,
         "timezone": "Asia/Kolkata",
     }
-    response = requests.get(OPEN_METEO_URL, params=params, timeout=60)
+    response = requests.get(OPEN_METEO_URL, params=params, timeout=(5, 15))
     response.raise_for_status()
     payload = response.json()
+    return _forecast_frame(payload), payload.get("current", {})
+
+
+def _forecast_frame(payload):
+    # Timestamps in the CSV are naive IST, matching the dashboard and old snapshots.
+    if payload.get("utc_offset_seconds", 19800) != 19800:
+        raise ValueError("Unexpected forecast timezone")
     hourly = payload.get("hourly", {})
-    frame = pd.DataFrame({
-        "timestamp": pd.to_datetime(hourly.get("time", []), errors="coerce"),
-        "pm25_forecast": pd.to_numeric(hourly.get("pm2_5", []), errors="coerce"),
-        "pm10_forecast": pd.to_numeric(hourly.get("pm10", []), errors="coerce"),
-    }).dropna(subset=["timestamp"])
-    current = payload.get("current", {})
-    return frame, current
+    times = hourly.get("time", [])
+    if not isinstance(times, list) or not times:
+        raise ValueError("Missing forecast timestamps")
+    frame = pd.DataFrame({"timestamp": pd.to_datetime(
+        times, format="%Y-%m-%dT%H:%M", errors="coerce"
+    )})
+    for field, column in (("pm2_5", "pm25_forecast"), ("pm10", "pm10_forecast"),
+                          ("us_aqi", "us_aqi")):
+        values = hourly.get(field)
+        if not isinstance(values, list) or len(values) != len(times):
+            raise ValueError(f"Incomplete {field} forecast")
+        series = pd.to_numeric(pd.Series(values), errors="coerce")
+        frame[column] = series.where(series.between(0, 10000))
+    start = pd.Timestamp.now(tz="Asia/Kolkata").floor("h").tz_localize(None)
+    valid_hours = frame.timestamp.between(start, start + pd.Timedelta(hours=119))
+    frame = frame[valid_hours & frame.timestamp.dt.minute.eq(0)]
+    frame = frame.dropna(subset=["pm25_forecast", "pm10_forecast", "us_aqi"], how="all")
+    if frame.empty or frame.timestamp.duplicated().any():
+        raise ValueError("Cannot use expired, empty or ambiguous forecast")
+    return frame.sort_values("timestamp")
 
 
-def main():
+def atomic_write(path, content):
+    with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+    try:
+        temp.write_text(content, encoding="utf-8")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def refresh():
+    """Keep each last good source independently. Never log request URLs with keys."""
     PROCESSED.mkdir(parents=True, exist_ok=True)
-    live_path = PROCESSED / "live_cpcb_pm25.csv"
-    forecast_path = PROCESSED / "open_meteo_air_quality_forecast.csv"
-    live_source_status = "CPCB via data.gov.in"
-
-    try:
-        live = fetch_live_cpcb()
-        live.to_csv(live_path, index=False)
-    except Exception as error:
-        print(f"CPCB live refresh failed; preserving last snapshot: {error}")
-        if live_path.exists():
-            live = pd.read_csv(live_path)
-            live["timestamp"] = pd.to_datetime(
-                live["timestamp"], format="mixed", dayfirst=True, errors="coerce"
-            )
-            live_source_status = "CPCB snapshot (last successful refresh)"
-        else:
-            raise
-
-    try:
-        forecast, current = fetch_open_meteo_forecast()
-        forecast.to_csv(forecast_path, index=False)
-    except Exception as error:
-        print(f"Open-Meteo refresh failed; preserving last snapshot: {error}")
-        if forecast_path.exists():
-            forecast = pd.read_csv(forecast_path)
-            current = {}
-        else:
-            raise
-
-    latest_timestamp = live["timestamp"].max()
-    status = {
-        "live_source": live_source_status,
-        "forecast_source": "CAMS via Open-Meteo",
-        "stations": int(live["station"].nunique()),
-        "records": int(len(live)),
-        "latest_observation": latest_timestamp.isoformat(),
-        "live_mean_pm25": round(float(live["pm25"].mean()), 2),
-        "live_median_pm25": round(float(live["pm25"].median()), 2),
-        "live_max_pm25": round(float(live["pm25"].max()), 2),
-        "open_meteo_current": current,
-        "fetched_at": pd.Timestamp.now(tz="Asia/Kolkata").isoformat(),
-    }
     status_path = PROCESSED / "live_status.json"
-    with status_path.open("w", encoding="utf-8") as file:
-        json.dump(status, file, indent=2)
-
-    print(f"Saved {len(live):,} live PM2.5 station rows to {live_path}")
-    print(f"Latest CPCB observation: {latest_timestamp}")
-    print(f"Saved {len(forecast):,} forecast hours to {forecast_path}")
-    print(f"Saved source status to {status_path}")
+    try:
+        status = json.loads(status_path.read_text(encoding="utf-8"))
+        if not isinstance(status, dict):
+            status = {}
+    except (OSError, ValueError):
+        status = {}
+    now = pd.Timestamp.now(tz="Asia/Kolkata").isoformat()
+    status.update(attempted_at=now, failed=[])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = {"forecast": pool.submit(fetch_open_meteo_forecast),
+                "stations": pool.submit(fetch_live_cpcb)}
+        for source, job in jobs.items():
+            try:
+                if source == "forecast":
+                    frame, current = job.result()
+                    filename = "open_meteo_air_quality_forecast.csv"
+                    fields = dict(open_meteo_current=current, forecast_source="CAMS via Open-Meteo")
+                else:
+                    frame = job.result()
+                    filename = "live_cpcb_pm25.csv"
+                    fields = dict(live_source="CPCB via data.gov.in",
+                                  stations=int(frame.station.nunique()), records=len(frame),
+                                  latest_observation=frame.timestamp.max().isoformat(),
+                                  live_mean_pm25=round(float(frame.pm25.mean()), 2),
+                                  live_median_pm25=round(float(frame.pm25.median()), 2),
+                                  live_max_pm25=round(float(frame.pm25.max()), 2))
+                atomic_write(PROCESSED / filename, frame.to_csv(index=False))
+                status.update(fields)
+                status[source + "_at"] = now
+            except Exception as exc:
+                print(f"{source} unavailable ({type(exc).__name__}). Keeping previous snapshot.")
+                status["failed"].append(source)
+    if not status["failed"]:
+        status["fetched_at"] = now
+    atomic_write(status_path, json.dumps(status, indent=2))
+    return status["failed"]
 
 
 if __name__ == "__main__":
-    main()
+    failures = refresh()
+    print("Refresh complete." if not failures else "Failed sources: " + ", ".join(failures))
+    raise SystemExit(int(bool(failures)))

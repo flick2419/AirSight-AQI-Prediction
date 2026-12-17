@@ -2,10 +2,8 @@ import json
 import os
 from pathlib import Path
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import shap
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import Ridge
@@ -17,6 +15,11 @@ try:
     from xgboost import XGBRegressor
 except ImportError:
     XGBRegressor = None
+
+if __package__:
+    from . import time_integrity
+else:  # python src/<script>.py
+    import time_integrity
 
 ROOT = Path(__file__).resolve().parents[1]
 PROCESSED_DIR = ROOT / "data" / "processed"
@@ -32,10 +35,19 @@ def evaluate_predictions(y_true, y_pred, model_name):
 
 def save_ridge_shap_plot(ridge_pipe, X_train, feature_cols):
     """Save a global SHAP feature-impact plot for the fitted Ridge model."""
+    try:
+        import matplotlib.pyplot as plt
+        import shap
+    except ImportError:
+        print("SHAP plot skipped. Install SHAP and Matplotlib to enable explanations.")
+        return None
+
     scaler = ridge_pipe.named_steps["scaler"]
     regressor = ridge_pipe.named_steps["regressor"]
     transformed = scaler.transform(X_train)
-    sample = transformed[: min(len(transformed), 2000)]
+    # Sample across the entire chronological training set.
+    indices = np.linspace(0, len(transformed) - 1, min(len(transformed), 2000), dtype=int)
+    sample = transformed[indices]
     explainer = shap.LinearExplainer(regressor, sample)
     shap_values = explainer(sample)
 
@@ -52,6 +64,19 @@ def save_ridge_shap_plot(ridge_pipe, X_train, feature_cols):
     plt.savefig(EXTERNAL_DIR / "shap_summary.png", dpi=180, bbox_inches="tight")
     plt.close()
     print(f"Saved SHAP summary to {EXTERNAL_DIR / 'shap_summary.png'}")
+    return EXTERNAL_DIR / "shap_summary.png"
+
+
+def observed_rows(frame):
+    """Compare every model and persistence on identical observed pairs."""
+    frame = frame.copy()
+    for col in ("pm25", "pm25_next_day"):
+        values = pd.to_numeric(frame[col], errors="coerce")
+        frame[col] = values.where(values.between(0, 1500))
+    frame = frame.dropna(subset=["pm25", "pm25_next_day"])
+    if frame.empty:
+        raise ValueError("No observed PM2.5 pairs available for evaluation.")
+    return frame
 
 
 def run_models():
@@ -62,9 +87,18 @@ def run_models():
         print("Split data not found. Run split_validate.py first.")
         return
         
-    train_df = pd.read_csv(train_path)
-    test_df = pd.read_csv(test_path)
+    verified = time_integrity.current(train_path) and time_integrity.current(test_path)
+    train_df = observed_rows(pd.read_csv(train_path))
+    test_df = observed_rows(pd.read_csv(test_path))
     
+    train_time = pd.to_datetime(train_df["timestamp"], utc=True)
+    test_time = pd.to_datetime(test_df["timestamp"], utc=True)
+    if (train_time.isna().any() or test_time.isna().any() or
+            train_time.max() + pd.Timedelta(hours=24) >= test_time.min()):
+        raise ValueError("Training targets must precede the first test timestamp.")
+    if len(test_df) < 2:
+        raise ValueError("At least two observed test pairs are needed to evaluate R².")
+
     # Select feature columns (excluding timestamps, station names, target)
     excluded = {'timestamp', 'station', 'pm25_next_day', 'aqi_category', 'pm25_subindex', 'aqi'}
     feature_cols = [
@@ -74,14 +108,17 @@ def run_models():
     if not feature_cols:
         raise ValueError("No numeric feature columns were found.")
     
-    X_train = train_df[feature_cols].fillna(0)
-    y_train = train_df['pm25_next_day'].fillna(train_df['pm25_next_day'].median())
-    
-    X_test = test_df[feature_cols].fillna(0)
-    y_test = test_df['pm25_next_day'].fillna(test_df['pm25_next_day'].median())
-    
+    # Only input features may be imputed, using training information.
+    train_inputs = train_df[feature_cols].replace([np.inf, -np.inf], np.nan)
+    medians = train_inputs.median().dropna()
+    feature_cols = list(medians.index)
+    X_train = train_inputs[feature_cols].fillna(medians)
+    X_test = test_df[feature_cols].replace([np.inf, -np.inf], np.nan).fillna(medians)
+    y_train = train_df["pm25_next_day"]
+    y_test = test_df["pm25_next_day"]
+
     # 1. Baseline: Naive Persistence (Tomorrow = Today's PM2.5)
-    y_persistence = test_df['pm25'].fillna(test_df['pm25'].median())
+    y_persistence = test_df["pm25"]
     results = {}
     predictions = test_df[['timestamp', 'station', 'pm25_next_day']].copy()
     results["Baseline (Persistence)"] = evaluate_predictions(
@@ -98,7 +135,7 @@ def run_models():
     y_pred_ridge = ridge_pipe.predict(X_test)
     results["Ridge Regression"] = evaluate_predictions(y_test, y_pred_ridge, "Ridge Regression")
     predictions["prediction_ridge"] = y_pred_ridge
-    save_ridge_shap_plot(ridge_pipe, X_train, feature_cols)
+    shap_path = save_ridge_shap_plot(ridge_pipe, X_train, feature_cols)
     
     # 3. Random Forest
     tree_model = RandomForestRegressor(
@@ -142,6 +179,19 @@ def run_models():
     predictions.to_csv(PROCESSED_DIR / "predictions.csv", index=False)
     with (PROCESSED_DIR / "results.json").open("w", encoding="utf-8") as file:
         json.dump(results, file, indent=2)
+    meta = {
+        "protocol": time_integrity.PROTOCOL if verified else "unverified",
+        "results_sha256": time_integrity.digest(PROCESSED_DIR / "results.json"),
+        "train_rows": len(train_df),
+        "test_rows": len(test_df),
+        "test_start": test_time.min().isoformat(),
+        "test_end": test_time.max().isoformat(),
+    }
+    if shap_path is not None:
+        meta["shap_sha256"] = time_integrity.digest(shap_path)
+    (PROCESSED_DIR / "evaluation_meta.json").write_text(
+        json.dumps(meta, indent=2), encoding="utf-8"
+    )
     print("Saved predictions to data/processed/predictions.csv")
     print("Saved metrics to data/processed/results.json")
     
