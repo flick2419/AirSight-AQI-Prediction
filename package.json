@@ -1,0 +1,8 @@
+{
+  "name": "airsight-aqi-prediction",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/production.test.mjs"
+  }
+}
