@@ -1,16 +1,103 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#111a30"><meta name="description" content="AirSight Delhi air quality intelligence">
-  <title>AirSight Delhi · Live air intelligence</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet"><link rel="stylesheet" href="/styles.css">
-</head>
-<body><div class="app-shell"><div class="scrim" id="scrim"></div>
-<aside class="sidebar" id="sidebar"><div class="brand"><span class="brand-mark">✦</span><span><b>AIRSIGHT</b><small>DELHI AIR CAMPAIGN</small></span><button class="close" id="closeNav">×</button></div>
-<div class="location-chip"><span>DL</span><div><b>New Delhi</b><small>India · 28.6139° N</small></div><i></i></div>
-<nav><label>EXPLORE</label><button class="nav active" data-view="overview">⌂ <span>Overview</span></button><button class="nav" data-view="map">◇ <span>Live quality map</span></button><button class="nav" data-view="forecast">◷ <span>Hourly forecast</span></button><label>UNDERSTAND</label><button class="nav" data-view="stations">▥ <span>Station network</span></button><button class="nav" data-view="health">♡ <span>Health & impact</span></button><button class="nav" data-view="guide">▤ <span>Delhi city guide</span></button><label>REVIEW</label><button class="nav" data-view="ranking">↕ <span>City ranking</span><em>LIVE</em></button><button class="nav" data-view="sources">◎ <span>Data sources</span></button></nav>
-<div class="sidebar-bottom"><div class="goal"><span>◌</span><div><b>Air awareness</b><small>Make the next outdoor hour count.</small></div></div><button class="nav" id="theme">☾ <span>Dark appearance</span></button><small class="saved">● Forecast updates hourly</small></div></aside>
-<main class="main"><header class="topbar"><div class="top-left"><button class="menu" id="openNav">☰</button><div class="crumb"><span>Delhi air quality</span><i>/</i><b id="crumb">Overview</b></div></div><div class="top-right"><span class="saved"><i></i> Source data available</span><button class="icon" id="searchToggle">⌕</button><button class="avatar">MP</button></div></header>
-<div class="content"><div class="page-head"><div><span class="eyebrow">LIVE AIR INTELLIGENCE · REFRESHED HOURLY</span><h1 id="title">Delhi air quality overview</h1><p id="description">Modelled conditions, station context and practical guidance for planning your day.</p></div><div class="head-actions"><div class="search" id="searchBox"><input id="citySearch" placeholder="Search a city…" aria-label="Search a city"><button id="searchBtn">⌕</button></div><button class="button" id="refresh">↻ Refresh</button></div></div><section id="view"></section><footer><b>AIRSIGHT DELHI</b><span>CAMS via Open-Meteo · CPCB via data.gov.in · Academic decision-support prototype</span><span>© 2026</span></footer></div></main></div><script type="module" src="/app.js"></script></body></html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#111a30" />
+    <meta
+      name="description"
+      content="Track Delhi station AQI, compare the last 24 hours and explore hourly pollution forecasts for cities worldwide."
+    />
+    <meta property="og:title" content="Airsight AQI Prediction" />
+    <title>Airsight AQI Prediction</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <a class="skip" href="#view">Skip to dashboard</a>
+    <div id="scrim" hidden></div>
+    <aside id="sidebar">
+      <a href="#overview" class="brand"
+        ><svg viewBox="0 0 40 40" width="40" aria-hidden="true">
+          <path
+            d="M7 15h12a3 3 0 1 0-3-3M7 21h21a3 3 0 1 0-3-3M10 27h10a3 3 0 1 1-3 3"
+          /></svg
+        ><span>Airsight<small>AQI Prediction</small></span></a
+      >
+      <button id="closeNav" aria-label="Close navigation">×</button>
+      <button class="chip" id="cityPick">
+        <span id="initials">DL</span
+        ><span><b id="cityName">Delhi</b><small id="country">India</small></span
+        ><span>⌄</span>
+      </button>
+      <nav aria-label="Main navigation" id="nav"></nav>
+      <div class="base">
+        <button id="theme" class="nav"></button
+        ><a href="#sources" class="aside-foot">About the readings ↗</a>
+      </div>
+    </aside>
+    <main>
+      <header class="top">
+        <button
+          id="openNav"
+          aria-controls="sidebar"
+          aria-label="Open navigation"
+          aria-expanded="false"
+        >
+          ☰
+        </button>
+        <span class="path"
+          >Airsight AQI Prediction <i>/</i>
+          <strong id="crumb">Overview</strong></span
+        >
+        <form role="search" id="search">
+          <input
+            type="search"
+            id="query"
+            aria-label="Search for a city"
+            placeholder="Search a city…"
+            autocomplete="off"
+          /><button aria-label="Search" type="submit">
+            <svg viewBox="0 0 24 24">
+              <circle cx="10" cy="10" r="7" />
+              <path d="m15 15 6 6" />
+            </svg>
+          </button>
+          <div id="suggest" hidden></div>
+        </form>
+        <button id="refresh" class="btn">
+          <svg viewBox="0 0 24 24">
+            <path d="M20 10a8 8 0 1 0-2 7M20 4v6h-6" /></svg
+          ><span>Refresh</span>
+        </button>
+      </header>
+      <div class="content">
+        <div class="heading">
+          <h1 id="title">Delhi air quality</h1>
+          <div id="status" role="status" aria-live="polite">
+            Checking sources…
+          </div>
+        </div>
+        <section id="view" tabindex="-1"></section>
+        <noscript
+          >Enable JavaScript to load the latest air quality readings.</noscript
+        >
+        <footer class="end">
+          <b>Airsight AQI Prediction</b
+          ><span
+            ><a href="https://aqi.delhi.gov.in/live">Delhi AQI</a> ·
+            <a href="https://ews.tropmet.res.in/">IITM</a> ·
+            <a href="https://atmosphere.copernicus.eu/">CAMS</a> via
+            <a href="https://open-meteo.com/">Open-Meteo</a></span
+          ><a href="#sources">Methodology ↗</a>
+        </footer>
+      </div>
+    </main>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

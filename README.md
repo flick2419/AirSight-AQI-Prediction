@@ -1,10 +1,40 @@
-# AirSight Delhi | Air quality forecasting
+# Airsight AQI Prediction
 
-A personal machine-learning project for station-level PM2.5 forecasting in Delhi.
-The project uses real OpenAQ observations, chronological evaluation, persistence
-and Ridge baselines, Random Forest, optional SVR/XGBoost, SHAP, and Streamlit.
+[Open the dashboard](https://airsight-aqi-prediction.vercel.app/) · [Delhi stations](https://airsight-aqi-prediction.vercel.app/#stations) · [Hourly forecast](https://airsight-aqi-prediction.vercel.app/#forecast) · [World map](https://airsight-aqi-prediction.vercel.app/#map) · [Data sources](https://airsight-aqi-prediction.vercel.app/#sources)
 
-## Explore the dashboard
+Track Delhi’s reported India AQI over the last 24 hours, compare stations, and explore hourly US AQI, PM2.5 and PM10 forecasts for 40 cities. Select a chart point or use the arrow keys to see the reading and local time. Download hourly forecasts, station lists and station histories as CSV.
+
+Airsight grew from a college Streamlit project into a production web dashboard on Vercel. The browser app uses JavaScript modules, local map geometry and two serverless endpoints. The original Python research pipeline and Streamlit interface are preserved below for reproducible offline experiments. The web forecast uses CAMS, independently of the experimental models.
+
+## How the dashboard works
+
+| View | Data and limitations |
+| --- | --- |
+| [Delhi observations](https://aqi.delhi.gov.in/live) | The Delhi government reports the city and station India AQI. We combine the latest report with its hourly archive for the preceding 24 hours. The city value comes from the publisher. |
+| [IITM AIRWISE](https://ews.tropmet.res.in/) | A backup for a missing or delayed report. It has no matching station IDs for joining individual histories. We leave missing hours empty. Reports over 3 hours old are flagged, and reports over 24 hours old are rejected. |
+| [Hourly forecast](https://open-meteo.com/en/docs/air-quality-api) | [CAMS](https://atmosphere.copernicus.eu/) via Open-Meteo, up to five calendar days including today. The chart begins at the current local model hour. Coverage depends on the pollutant and forecast run. |
+| World map and ranking | Current model estimates for the tracked city coordinates. Unavailable values are excluded from the ranking. The map uses [Natural Earth](https://www.naturalearthdata.com/) boundaries from [world-atlas](https://github.com/topojson/world-atlas). |
+
+India AQI and US AQI use different thresholds. Local monitors and regional model estimates can disagree. A lower forecast hour can still have unhealthy air. Follow local public health advisories.
+
+**Refresh** requests a new check of the active data sources, bypassing the normal Vercel response cache. The dashboard also checks every ten minutes while visible and at model-hour changes. It distinguishes a successful check with unchanged readings from an outage. The source time is displayed alongside each reading. If a provider fails, the browser keeps usable data locally for up to 12 hours for forecasts and 24 hours for observations. Real zeros are retained, internal gaps remain unconnected and trailing missing hours are trimmed. Delhi reports and archives are public feeds whose availability and formats can change.
+
+## Run the production app locally
+
+Use Node.js 22 or later. Run `npx vercel dev` from the repository root to serve the dashboard and API handlers. No station API key is needed for this version. The live dashboard is deployed from `main`.
+
+```sh
+node --test tests/production.test.mjs
+python -m pip install playwright
+python -m playwright install chromium
+python tests/vercel_smoke.py
+```
+
+The browser check serves local fixtures and tests Refresh, data gaps, outages, search, navigation, CSV downloads, keyboard controls, and mobile layouts without calling upstream services.
+
+## Original Streamlit research app
+
+The rest of this guide applies to the Python project. It uses OpenAQ observations, chronological evaluation, persistence and Ridge baselines, Random Forest, optional SVR/XGBoost and SHAP.
 
 For the dashboard alone, install pandas, requests and Streamlit 1.67.0 in a fresh Python 3.12 environment. Use the full setup below for model training.
 
@@ -23,7 +53,7 @@ The station feed may omit units. Station averages stay separate from the central
 
 A first visit starts a background refresh when the previous attempt is over an hour old. Manual refreshes share a 30-second cooldown per server process. CPCB and CAMS update independently. A failed request preserves that source's last snapshot. Forecast downloads older than 12 hours are marked stale. These freshness thresholds are app conventions. The command-line updater returns a nonzero exit status on partial or total failure.
 
-## Project boundaries
+## Research boundaries
 
 - This is an academic decision-support prototype, not an official CPCB forecast.
 - The PM2.5 model is separate from the city/state AQI summary dataset.
@@ -123,15 +153,3 @@ python -m pip install playwright
 python -m playwright install chromium
 python tests/browser_smoke.py
 ```
-
-
-## Vercel production app
-
-The browser dashboard is deployed from `index.html`, `app.js`, `styles.css`, and the serverless `api/stations.js` endpoint. The legacy Streamlit UI remains available for research and local development. Vercel uses the browser app for the production surface.
-
-
-## Product evolution
-
-AirSight started as a college-level Streamlit and machine-learning prototype. The production surface now runs on Vercel as a browser-native product with a Syllabus Quest-inspired navigation system, responsive cards, a live map surface, city ranking, hourly planning, station context, health guidance, a Delhi city guide, source transparency and server-side CPCB access. The research pipeline remains in Python so its training and evaluation work stays reproducible. This separation gives the project a deployable product layer while preserving its academic experiment layer.
-
-The reference product patterns that influenced the redesign were the hourly planning workflow, model-versus-station explanation, map layers, city guides, rankings, health education and explicit data-source boundaries. AirSight uses its own visual system and Delhi-specific content.
